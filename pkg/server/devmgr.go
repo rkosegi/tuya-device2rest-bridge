@@ -17,74 +17,229 @@ limitations under the License.
 package server
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 
 	"github.com/rkosegi/tuya-device2rest-bridge/pkg/api"
 	"github.com/rkosegi/tuya-proto/client"
+	"github.com/rkosegi/tuya-proto/dto"
 	"github.com/rkosegi/tuya-proto/proto"
-	"github.com/samber/lo"
 )
 
+var (
+	errResponseTimeout = errors.New("timeout waiting for response from device")
+	errDeviceClosed    = errors.New("device was closed")
+)
+
+// devCtx holds long-running session to single device.
+// Session is kept alive using heartbeats and is re-established automatically when connection is lost.
 type devCtx struct {
-	cfg      api.DeviceSpec
-	protoVer proto.Version
-	l        *slog.Logger
-	cl       client.BlockingClient
+	cfg    api.DeviceSpec
+	ver    proto.Version
+	l      *slog.Logger
+	sess   client.Session
+	cancel context.CancelFunc
+	// closed once packet consumer exits (session was stopped)
+	done chan struct{}
+
+	// serializes commands, so that response can be correlated with request
+	cmdMu sync.Mutex
+	// guards waiter
+	mu sync.Mutex
+	// receives packets while command is in flight, nil otherwise
+	waiter chan *proto.Packet
 }
 
-func (d *devCtx) Client() client.BlockingClient {
-	return d.cl
-}
-
-func (d *devCtx) Connect() error {
-	d.cl = client.NewBlockingClient(d.protoVer, d.cfg.Address, []byte(d.cfg.Key),
-		client.WithTimeout(d.cfg.ConnectTimeout),
-		client.WithReadTimeout(d.cfg.ReadTimeout),
-		client.WithWriteTimeout(d.cfg.WriteTimeout),
-		client.WithLogger(d.l))
-	d.l.Debug("Connect")
-	return d.cl.Connect()
-}
-
-func (d *devCtx) Close() (err error) {
-	if d.cl != nil {
-		d.l.Debug("closing client")
-		err = d.cl.Close()
-		d.cl = nil
-	}
-	return
+// DeviceStats are protocol statistics of device session.
+type DeviceStats struct {
+	dto.ProtoStats
+	Connected bool `json:"connected"`
 }
 
 func (d *devMgr) newDevCtx(dev api.DeviceSpec) *devCtx {
-	return &devCtx{
-		cfg:      dev,
-		protoVer: dev.Protocol.AsProto(),
-		l:        d.l.With("device", dev.Name),
+	dc := &devCtx{
+		cfg:  dev,
+		ver:  dev.Protocol.AsProto(),
+		l:    d.l.With("device", dev.Name, "address", dev.Address, "protocol", dev.Protocol),
+		done: make(chan struct{}),
+	}
+	opts := []client.SessionOpt{
+		client.WithSessionLogger(dc.l),
+		client.WithDeviceId(dev.Id),
+		client.WithClientOpts(
+			client.WithTimeout(dev.ConnectTimeout),
+			client.WithWriteTimeout(dev.WriteTimeout),
+		),
+		client.WithOnConnect(func(_ context.Context, _ client.Session) {
+			dc.l.Info("connected to device")
+		}),
+	}
+	if dev.HeartbeatInterval > 0 {
+		opts = append(opts, client.WithHeartbeatInterval(dev.HeartbeatInterval))
+	}
+	dc.sess = client.NewSession(dc.ver, dev.Address, []byte(dev.Key), opts...)
+	return dc
+}
+
+// start runs session in background until Close is called (or parent context is cancelled).
+func (d *devCtx) start(ctx context.Context) {
+	ctx, d.cancel = context.WithCancel(ctx)
+	go func() {
+		_ = d.sess.Run(ctx)
+	}()
+	go func() {
+		defer close(d.done)
+		// channel is closed by session once Run returns
+		for pkt := range d.sess.Packets() {
+			d.dispatch(pkt)
+		}
+	}()
+}
+
+// dispatch forwards packet to in-flight command, if any.
+func (d *devCtx) dispatch(pkt *proto.Packet) {
+	d.mu.Lock()
+	w := d.waiter
+	d.mu.Unlock()
+	if w == nil {
+		d.l.Debug("unsolicited packet", "cmdId", pkt.CmdId, "payload", string(pkt.DecryptedPayload))
+		return
+	}
+	select {
+	case w <- pkt:
+	default:
+		d.l.Warn("dropping packet, consumer is too slow", "cmdId", pkt.CmdId)
 	}
 }
 
+func (d *devCtx) setWaiter(ch chan *proto.Packet) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.waiter = ch
+}
+
+func isControlCmd(cmd proto.CmdIdType) bool {
+	return cmd == proto.CmdIdTypeControl || cmd == proto.CmdIdTypeControlNew
+}
+
+// Command sends command to device over established session and waits for response.
+// Device answers control commands (CONTROL, CONTROL_NEW) with empty ACK followed by STATUS,
+// in such case content of STATUS is returned.
+// Returned map is empty if device only acknowledged command.
+func (d *devCtx) Command(ctx context.Context, cmd proto.CmdIdType, payload any) (map[string]any, error) {
+	if !d.sess.Connected() {
+		return nil, client.ErrNotConnected
+	}
+	d.cmdMu.Lock()
+	defer d.cmdMu.Unlock()
+
+	ch := make(chan *proto.Packet, 16)
+	d.setWaiter(ch)
+	defer d.setWaiter(nil)
+
+	if err := d.sess.Send(cmd, payload); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.ReadTimeout)
+	defer cancel()
+
+	acked := false
+	for {
+		select {
+		case pkt := <-ch:
+			if pkt.CmdId != cmd && !(acked && pkt.CmdId == proto.CmdIdTypeStatus) {
+				d.l.Debug("ignoring unrelated packet", "cmdId", pkt.CmdId, "payload", string(pkt.DecryptedPayload))
+				continue
+			}
+			var m map[string]any
+			if err := pkt.GetJsonPayload(&m); err != nil {
+				return nil, fmt.Errorf("unable to parse response (cmdId=%d): %w", pkt.CmdId, err)
+			}
+			if m != nil {
+				return m, nil
+			}
+			// empty response
+			if !isControlCmd(cmd) {
+				return map[string]any{}, nil
+			}
+			// ACK of control command, STATUS should follow
+			acked = true
+		case <-d.done:
+			return nil, errDeviceClosed
+		case <-ctx.Done():
+			if acked {
+				// command was accepted, but device didn't report any status change (e.g. DP already had requested value)
+				return map[string]any{}, nil
+			}
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, fmt.Errorf("%w after %v", errResponseTimeout, d.cfg.ReadTimeout)
+			}
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (d *devCtx) Stats() DeviceStats {
+	return DeviceStats{
+		ProtoStats: d.sess.Stats(),
+		Connected:  d.sess.Connected(),
+	}
+}
+
+// Close stops session and waits until it is terminated.
+func (d *devCtx) Close() error {
+	if d.cancel != nil {
+		d.l.Debug("closing session")
+		d.cancel()
+		<-d.done
+	}
+	return nil
+}
+
 type devMgr struct {
-	l    *slog.Logger
-	lock sync.RWMutex
-	devs map[string]*devCtx
+	l      *slog.Logger
+	ctx    context.Context
+	cancel context.CancelFunc
+	devs   map[string]*devCtx
+}
+
+// add creates device context and starts its session.
+func (d *devMgr) add(dev api.DeviceSpec) *devCtx {
+	dc := d.newDevCtx(dev)
+	dc.start(d.ctx)
+	d.devs[dev.Name] = dc
+	return dc
+}
+
+// remove stops session of device (if exists) and forgets it.
+func (d *devMgr) remove(name string) {
+	if dc, exists := d.devs[name]; exists {
+		_ = dc.Close()
+		delete(d.devs, name)
+	}
 }
 
 func (d *devMgr) Close() error {
-	lo.ForEach(lo.Values(d.devs), func(dc *devCtx, _ int) {
-		_ = dc.Close()
-	})
-	clear(d.devs)
+	d.cancel()
+	for name := range d.devs {
+		d.remove(name)
+	}
 	return nil
 }
 
 func newDevMgr(cfg *api.AppConfig, l *slog.Logger) *devMgr {
+	ctx, cancel := context.WithCancel(context.Background())
 	dm := &devMgr{
-		devs: make(map[string]*devCtx),
-		l:    l,
+		devs:   make(map[string]*devCtx),
+		l:      l,
+		ctx:    ctx,
+		cancel: cancel,
 	}
 	for _, dev := range cfg.Devices {
-		dm.devs[dev.Name] = dm.newDevCtx(dev)
+		dm.add(dev)
 	}
 	return dm
 }

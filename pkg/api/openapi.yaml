@@ -217,7 +217,7 @@ components:
         heartbeatInterval:
           type: string
           description: |-
-            ow often to send heartbeat to keep session with device alive.
+            How often to send heartbeat to keep session with device alive.
             Default value is 10s
           x-go-type: time.Duration
         protocol:

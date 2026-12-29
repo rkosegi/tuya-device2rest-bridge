@@ -30,6 +30,8 @@ func (dp DeviceProtocol) AsProto() proto.Version {
 		return proto.Version31
 	case Tuya34:
 		return proto.Version34
+	case Tuya35:
+		return proto.Version35
 	default:
 		return proto.Version31
 	}
@@ -44,5 +46,8 @@ func (dev *DeviceSpec) Normalize() {
 	}
 	if dev.WriteTimeout == 0 {
 		dev.WriteTimeout = 10 * time.Second
+	}
+	if dev.HeartbeatInterval == 0 {
+		dev.HeartbeatInterval = 10 * time.Second
 	}
 }
