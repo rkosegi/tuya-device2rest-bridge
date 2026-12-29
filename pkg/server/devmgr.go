@@ -126,8 +126,8 @@ func isControlCmd(cmd proto.CmdIdType) bool {
 }
 
 // Command sends command to device over established session and waits for response.
-// Device answers control commands (CONTROL, CONTROL_NEW) with empty ACK followed by STATUS,
-// in such case content of STATUS is returned.
+// Device answers control commands (CONTROL, CONTROL_NEW) with empty ACK and STATUS (in any order),
+// in such case content of first STATUS is returned.
 // Returned map is empty if device only acknowledged command.
 func (d *devCtx) Command(ctx context.Context, cmd proto.CmdIdType, payload any) (map[string]any, error) {
 	if !d.sess.Connected() {
@@ -150,7 +150,8 @@ func (d *devCtx) Command(ctx context.Context, cmd proto.CmdIdType, payload any) 
 	for {
 		select {
 		case pkt := <-ch:
-			if pkt.CmdId != cmd && !(acked && pkt.CmdId == proto.CmdIdTypeStatus) {
+			// some devices (e.g. v3.5 bulbs) send STATUS before ACK, so accept it regardless of order
+			if pkt.CmdId != cmd && !(isControlCmd(cmd) && pkt.CmdId == proto.CmdIdTypeStatus) {
 				d.l.Debug("ignoring unrelated packet", "cmdId", pkt.CmdId, "payload", string(pkt.DecryptedPayload))
 				continue
 			}
