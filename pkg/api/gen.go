@@ -75,7 +75,7 @@ type DeviceSpec struct {
 	// Default value is 10s
 	ConnectTimeout time.Duration `json:"connectTimeout"`
 
-	// HeartbeatInterval ow often to send heartbeat to keep session with device alive.
+	// HeartbeatInterval How often to send heartbeat to keep session with device alive.
 	// Default value is 10s
 	HeartbeatInterval time.Duration `json:"heartbeatInterval"`
 
@@ -444,20 +444,20 @@ var swaggerSpec = []string{
 	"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",
-	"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",
+	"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",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

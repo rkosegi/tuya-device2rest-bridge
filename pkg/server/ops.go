@@ -17,6 +17,7 @@ limitations under the License.
 package server
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -64,19 +65,12 @@ func (i *impl) GetDevice(w http.ResponseWriter, _ *http.Request, name api.Device
 	out.SendWithStatus(w, nil, http.StatusNotFound)
 }
 
-func (i *impl) deleteDeviceByName(name string) {
-	if dev, exists := (i.mgr.devs)[name]; exists {
-		_ = dev.Close()
-	}
-	delete(i.cfg.Devices, name)
-	delete(i.mgr.devs, name)
-}
-
 func (i *impl) DeleteDevice(w http.ResponseWriter, _ *http.Request, name api.Device) {
 	i.rwlock.Lock()
 	defer i.rwlock.Unlock()
 
-	i.deleteDeviceByName(name)
+	i.mgr.remove(name)
+	delete(i.cfg.Devices, name)
 	out.SendWithStatus(w, nil, http.StatusNoContent)
 }
 
@@ -93,69 +87,66 @@ func (i *impl) CreateDevice(w http.ResponseWriter, r *http.Request) {
 		out.SendWithStatus(w, fmt.Errorf("device with name %s already exists", newDev.Name), http.StatusConflict)
 		return
 	}
-	i.mgr.devs[newDev.Name] = i.mgr.newDevCtx(*newDev)
+	newDev.Normalize()
+	if i.cfg.Devices == nil {
+		i.cfg.Devices = api.DeviceMap{}
+	}
+	i.cfg.Devices[newDev.Name] = *newDev
+	i.mgr.add(*newDev)
+	censored := *newDev
+	censored.Key = dummyKey
+	out.SendWithStatus(w, censored, http.StatusCreated)
+}
 
+// lookupDevice returns device context by name, or nil if no such device exists.
+func (i *impl) lookupDevice(name string) *devCtx {
+	i.rwlock.RLock()
+	defer i.rwlock.RUnlock()
+	return i.mgr.devs[name]
 }
 
 func (i *impl) SendCommand(w http.ResponseWriter, r *http.Request, device api.Device, cmdId int) {
-
-	i.rwlock.RLock()
-	defer i.rwlock.RUnlock()
-
-	var err error
-	if dev, exists := i.mgr.devs[device]; exists {
-
-		if err = dev.Connect(); err != nil {
-			out.SendWithStatus(w, err, http.StatusInternalServerError)
-			return
-		}
-		cl := dev.Client()
-		defer func(cl client.BlockingClient) {
-			_ = cl.Close()
-		}(cl)
-
-		var rb *api.SendCommandJSONRequestBody
-		if rb, err = body.ConsumeAs[api.SendCommandJSONRequestBody](r); err != nil {
-			out.SendWithStatus(w, err, http.StatusBadRequest)
-			return
-		}
-
-		payload := make(map[string]any)
-		if rb.DefaultRequest != nil && *rb.DefaultRequest == true {
-			payload["devId"] = dev.cfg.Id
-			payload["gwId"] = dev.cfg.Id
-			payload["uid"] = dev.cfg.Id
-			payload["t"] = int(time.Now().Unix())
-		}
-
-		if rb.Payload != nil {
-			maps.Copy(payload, *rb.Payload)
-		}
-
-		if err = cl.Send(proto.CmdIdType(cmdId), payload); err != nil {
-			out.SendWithStatus(w, err, http.StatusInternalServerError)
-			return
-		}
-
-		var m map[string]any
-		if err = cl.Read(&m); err != nil {
-			out.SendWithStatus(w, err, http.StatusInternalServerError)
-			return
-		}
-		out.SendWithStatus(w, m, http.StatusOK)
+	dev := i.lookupDevice(device)
+	if dev == nil {
+		out.SendWithStatus(w, nil, http.StatusNotFound)
 		return
+	}
+
+	rb, err := body.ConsumeAs[api.SendCommandJSONRequestBody](r)
+	if err != nil {
+		out.SendWithStatus(w, err, http.StatusBadRequest)
+		return
+	}
+
+	payload := make(map[string]any)
+	if rb.DefaultRequest != nil && *rb.DefaultRequest {
+		payload["devId"] = dev.cfg.Id
+		payload["gwId"] = dev.cfg.Id
+		payload["uid"] = dev.cfg.Id
+		payload["t"] = int(time.Now().Unix())
+	}
+
+	if rb.Payload != nil {
+		maps.Copy(payload, *rb.Payload)
+	}
+
+	m, err := dev.Command(r.Context(), proto.CmdIdType(cmdId), payload)
+	switch {
+	case err == nil:
+		out.SendWithStatus(w, m, http.StatusOK)
+	case errors.Is(err, client.ErrNotConnected):
+		out.SendWithStatus(w, err, http.StatusServiceUnavailable)
+	case errors.Is(err, errResponseTimeout):
+		out.SendWithStatus(w, err, http.StatusGatewayTimeout)
+	default:
+		out.SendWithStatus(w, err, http.StatusInternalServerError)
 	}
 }
 
-func (i *impl) GetDeviceStats(w http.ResponseWriter, r *http.Request, device api.Device) {
-	i.rwlock.RLock()
-	defer i.rwlock.RUnlock()
-
-	if dev, exists := i.mgr.devs[device]; exists {
-		if dev.cl != nil {
-			out.SendWithStatus(w, dev.cl.Stats(), http.StatusOK)
-			return
-		}
+func (i *impl) GetDeviceStats(w http.ResponseWriter, _ *http.Request, device api.Device) {
+	if dev := i.lookupDevice(device); dev != nil {
+		out.SendWithStatus(w, dev.Stats(), http.StatusOK)
+		return
 	}
 	out.SendWithStatus(w, nil, http.StatusNotFound)
 }
