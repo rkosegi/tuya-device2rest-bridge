@@ -220,6 +220,22 @@ func TestSendCommand(t *testing.T) {
 				t.Errorf("control: expected status update, got %v", m)
 			}
 
+			// ACK arriving after STATUS (which was used as response) is consumed silently
+			dev := i.lookupDevice("plug")
+			deadline := time.Now().Add(time.Second)
+			for {
+				dev.mu.Lock()
+				pending := dev.hasPendingAck
+				dev.mu.Unlock()
+				if !pending {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("late ACK was not consumed")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
 			// session is kept alive by heartbeats and reused for all commands
 			time.Sleep(200 * time.Millisecond)
 			if c := d.conns.Load(); c != 1 {
