@@ -19,6 +19,7 @@ package server
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -42,6 +43,8 @@ type fakeDevice struct {
 	ln    net.Listener
 	conns atomic.Int32
 	hbs   atomic.Int32
+	// when true, STATUS is sent before ACK of control command (observed on v3.5 bulbs)
+	statusFirst bool
 }
 
 func newFakeDevice(t *testing.T, ver proto.Version) *fakeDevice {
@@ -126,8 +129,11 @@ func (d *fakeDevice) serve(conn net.Conn) {
 				reply(pkt.CmdId, `{"dps":{"1":true,"20":2301}}`)...)
 			_, _ = conn.Write(out)
 		case proto.CmdIdTypeControl, proto.CmdIdTypeControlNew:
-			out := append(reply(pkt.CmdId, ""), reply(proto.CmdIdTypeStatus, `{"dps":{"1":false}}`)...)
-			_, _ = conn.Write(out)
+			ack, status := reply(pkt.CmdId, ""), reply(proto.CmdIdTypeStatus, `{"dps":{"1":false}}`)
+			if d.statusFirst {
+				ack, status = status, ack
+			}
+			_, _ = conn.Write(append(ack, status...))
 		}
 	}
 }
@@ -173,13 +179,17 @@ func TestSendCommand(t *testing.T) {
 		ver     proto.Version
 		query   proto.CmdIdType
 		control proto.CmdIdType
+		// device sends STATUS before ACK
+		statusFirst bool
 	}{
-		{api.Tuya31, proto.Version31, proto.CmdIdTypeDpQuery, proto.CmdIdTypeControl},
-		{api.Tuya34, proto.Version34, proto.CmdIdTypeDpQueryNew, proto.CmdIdTypeControlNew},
-		{api.Tuya35, proto.Version35, proto.CmdIdTypeDpQueryNew, proto.CmdIdTypeControlNew},
+		{api.Tuya31, proto.Version31, proto.CmdIdTypeDpQuery, proto.CmdIdTypeControl, false},
+		{api.Tuya34, proto.Version34, proto.CmdIdTypeDpQueryNew, proto.CmdIdTypeControlNew, false},
+		{api.Tuya35, proto.Version35, proto.CmdIdTypeDpQueryNew, proto.CmdIdTypeControlNew, false},
+		{api.Tuya35, proto.Version35, proto.CmdIdTypeDpQueryNew, proto.CmdIdTypeControlNew, true},
 	} {
-		t.Run(string(tc.proto), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/statusFirst=%v", tc.proto, tc.statusFirst), func(t *testing.T) {
 			d := newFakeDevice(t, tc.ver)
+			d.statusFirst = tc.statusFirst
 			i := newTestServer(t, api.DeviceMap{"plug": {
 				Id:                "bf27c19ef5c8278ad83tbh",
 				Address:           d.ln.Addr().String(),
@@ -197,8 +207,12 @@ func TestSendCommand(t *testing.T) {
 				t.Errorf("query: unexpected response %v", m)
 			}
 
+			start := time.Now()
 			code, m = sendCommand(t, i, "plug", tc.control,
 				`{"payload":{"protocol":5,"t":1,"data":{"dps":{"1":false}}}}`)
+			if took := time.Since(start); took > 500*time.Millisecond {
+				t.Errorf("control: response took %v, status update was not used as response", took)
+			}
 			if code != http.StatusOK {
 				t.Fatalf("control: unexpected status %d: %v", code, m)
 			}
