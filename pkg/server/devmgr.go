@@ -22,12 +22,18 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/rkosegi/tuya-device2rest-bridge/pkg/api"
 	"github.com/rkosegi/tuya-proto/client"
 	"github.com/rkosegi/tuya-proto/dto"
 	"github.com/rkosegi/tuya-proto/proto"
 )
+
+// followUpWindow is how long after control command STATUS updates are attributed to it.
+// Devices often report changed DPs in several packets (e.g. bulb reports switch and countdown separately),
+// while only the first one is used as response.
+const followUpWindow = time.Second
 
 var (
 	errResponseTimeout = errors.New("timeout waiting for response from device")
@@ -54,6 +60,8 @@ type devCtx struct {
 	// control command, which was answered by STATUS before its ACK arrived, so the ACK is still expected
 	pendingAck    proto.CmdIdType
 	hasPendingAck bool
+	// STATUS updates received before this time are follow-ups of last control command
+	followUpUntil time.Time
 }
 
 // DeviceStats are protocol statistics of device session.
@@ -123,6 +131,10 @@ func (d *devCtx) unsolicited(pkt *proto.Packet) {
 	if d.isLateAck(pkt) {
 		return
 	}
+	if pkt.CmdId == proto.CmdIdTypeStatus && time.Now().Before(d.followUpUntil) {
+		d.l.Debug("status update following command", "cmdId", d.pendingAck, "payload", string(pkt.DecryptedPayload))
+		return
+	}
 	d.l.Debug("unsolicited packet", "cmdId", pkt.CmdId, "payload", string(pkt.DecryptedPayload))
 }
 
@@ -146,8 +158,9 @@ func (d *devCtx) setWaiter(ch chan *proto.Packet) {
 	defer d.mu.Unlock()
 	d.waiter = ch
 	if ch != nil {
-		// ACK of previous command is no longer expected
+		// ACK and status updates of previous command are no longer expected
 		d.hasPendingAck = false
+		d.followUpUntil = time.Time{}
 	}
 }
 
@@ -159,6 +172,9 @@ func (d *devCtx) finishCommand(cmd proto.CmdIdType, acked bool) {
 	ch := d.waiter
 	d.waiter = nil
 	d.pendingAck, d.hasPendingAck = cmd, isControlCmd(cmd) && !acked
+	if isControlCmd(cmd) {
+		d.followUpUntil = time.Now().Add(followUpWindow)
+	}
 	for {
 		select {
 		case pkt := <-ch:

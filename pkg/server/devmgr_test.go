@@ -18,6 +18,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -25,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -134,18 +136,47 @@ func (d *fakeDevice) serve(conn net.Conn) {
 				ack, status = status, ack
 			}
 			_, _ = conn.Write(append(ack, status...))
+			// real devices report changed DPs once more, in separate packets
+			time.Sleep(10 * time.Millisecond)
+			_, _ = conn.Write(append(reply(proto.CmdIdTypeStatus, `{"dps":{"26":0}}`),
+				reply(proto.CmdIdTypeStatus, `{"dps":{"1":false}}`)...))
 		}
 	}
 }
 
+// countingHandler counts log records by message.
+type countingHandler struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (h *countingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *countingHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.counts[r.Message]++
+	return nil
+}
+func (h *countingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *countingHandler) WithGroup(string) slog.Handler      { return h }
+func (h *countingHandler) count(msg string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.counts[msg]
+}
+
 func newTestServer(t *testing.T, devs api.DeviceMap) *impl {
+	return newTestServerWithLog(t, devs, &countingHandler{counts: map[string]int{}})
+}
+
+func newTestServerWithLog(t *testing.T, devs api.DeviceMap, h slog.Handler) *impl {
 	for name, dev := range devs {
 		dev.Name = name
 		dev.Key = string(testKey)
 		dev.Normalize()
 		devs[name] = dev
 	}
-	srv, err := New(&api.AppConfig{Devices: devs}, WithLogger(slog.New(slog.DiscardHandler)))
+	srv, err := New(&api.AppConfig{Devices: devs}, WithLogger(slog.New(h)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,13 +221,14 @@ func TestSendCommand(t *testing.T) {
 		t.Run(fmt.Sprintf("%s/statusFirst=%v", tc.proto, tc.statusFirst), func(t *testing.T) {
 			d := newFakeDevice(t, tc.ver)
 			d.statusFirst = tc.statusFirst
-			i := newTestServer(t, api.DeviceMap{"plug": {
+			logs := &countingHandler{counts: map[string]int{}}
+			i := newTestServerWithLog(t, api.DeviceMap{"plug": {
 				Id:                "bf27c19ef5c8278ad83tbh",
 				Address:           d.ln.Addr().String(),
 				Protocol:          tc.proto,
 				ReadTimeout:       time.Second,
 				HeartbeatInterval: 50 * time.Millisecond,
-			}})
+			}}, logs)
 			waitConnected(t, i, "plug")
 
 			code, m := sendCommand(t, i, "plug", tc.query, `{"defaultRequest":true}`)
@@ -238,6 +270,13 @@ func TestSendCommand(t *testing.T) {
 
 			// session is kept alive by heartbeats and reused for all commands
 			time.Sleep(200 * time.Millisecond)
+			// all packets caused by control command are attributed to it
+			if n := logs.count("unsolicited packet"); n != 0 {
+				t.Errorf("expected no unsolicited packets, got %d", n)
+			}
+			if n := logs.count("status update following command"); n < 2 {
+				t.Errorf("expected follow-up status updates to be logged, got %d", n)
+			}
 			if c := d.conns.Load(); c != 1 {
 				t.Errorf("expected single connection, got %d", c)
 			}
