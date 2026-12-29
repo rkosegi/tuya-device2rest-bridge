@@ -162,7 +162,10 @@ components:
       type: string
       enum:
         - tuya3.1
+        - tuya3.2
+        - tuya3.3
         - tuya3.4
+        - tuya3.5
 
     DeviceList:
       description: List of devices, sorted by name
@@ -211,6 +214,12 @@ components:
             Network write timeout.
             Default value is 10s
           x-go-type: time.Duration
+        heartbeatInterval:
+          type: string
+          description: |-
+            ow often to send heartbeat to keep session with device alive.
+            Default value is 10s
+          x-go-type: time.Duration
         protocol:
           $ref: '#/components/schemas/DeviceProtocol'
       required:
@@ -222,3 +231,4 @@ components:
         - connectTimeout
         - readTimeout
         - writeTimeout
+        - heartbeatInterval
