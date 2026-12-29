@@ -51,6 +51,9 @@ type devCtx struct {
 	mu sync.Mutex
 	// receives packets while command is in flight, nil otherwise
 	waiter chan *proto.Packet
+	// control command, which was answered by STATUS before its ACK arrived, so the ACK is still expected
+	pendingAck    proto.CmdIdType
+	hasPendingAck bool
 }
 
 // DeviceStats are protocol statistics of device session.
@@ -102,23 +105,68 @@ func (d *devCtx) start(ctx context.Context) {
 // dispatch forwards packet to in-flight command, if any.
 func (d *devCtx) dispatch(pkt *proto.Packet) {
 	d.mu.Lock()
-	w := d.waiter
-	d.mu.Unlock()
-	if w == nil {
-		d.l.Debug("unsolicited packet", "cmdId", pkt.CmdId, "payload", string(pkt.DecryptedPayload))
+	defer d.mu.Unlock()
+	if d.waiter == nil {
+		d.unsolicited(pkt)
 		return
 	}
+	// non-blocking, so it's safe to hold the lock
 	select {
-	case w <- pkt:
+	case d.waiter <- pkt:
 	default:
 		d.l.Warn("dropping packet, consumer is too slow", "cmdId", pkt.CmdId)
 	}
+}
+
+// unsolicited handles packet received while no command is in flight. Must be called with d.mu held.
+func (d *devCtx) unsolicited(pkt *proto.Packet) {
+	if d.isLateAck(pkt) {
+		return
+	}
+	d.l.Debug("unsolicited packet", "cmdId", pkt.CmdId, "payload", string(pkt.DecryptedPayload))
+}
+
+// isLateAck reports whether packet is ACK of control command, which was already answered by STATUS.
+// Such ACK is expected and silently consumed.
+// Must be called with d.mu held.
+func (d *devCtx) isLateAck(pkt *proto.Packet) bool {
+	if !d.hasPendingAck || pkt.CmdId != d.pendingAck {
+		return false
+	}
+	var m map[string]any
+	if err := pkt.GetJsonPayload(&m); err != nil || m != nil {
+		return false
+	}
+	d.hasPendingAck = false
+	return true
 }
 
 func (d *devCtx) setWaiter(ch chan *proto.Packet) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.waiter = ch
+	if ch != nil {
+		// ACK of previous command is no longer expected
+		d.hasPendingAck = false
+	}
+}
+
+// finishCommand stops forwarding packets to command, remembering whether ACK of control command is still expected.
+// Packets already queued for command, but not consumed by it, are handled as unsolicited.
+func (d *devCtx) finishCommand(cmd proto.CmdIdType, acked bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ch := d.waiter
+	d.waiter = nil
+	d.pendingAck, d.hasPendingAck = cmd, isControlCmd(cmd) && !acked
+	for {
+		select {
+		case pkt := <-ch:
+			d.unsolicited(pkt)
+		default:
+			return
+		}
+	}
 }
 
 func isControlCmd(cmd proto.CmdIdType) bool {
@@ -138,7 +186,8 @@ func (d *devCtx) Command(ctx context.Context, cmd proto.CmdIdType, payload any) 
 
 	ch := make(chan *proto.Packet, 16)
 	d.setWaiter(ch)
-	defer d.setWaiter(nil)
+	acked := false
+	defer func() { d.finishCommand(cmd, acked) }()
 
 	if err := d.sess.Send(cmd, payload); err != nil {
 		return nil, err
@@ -146,7 +195,6 @@ func (d *devCtx) Command(ctx context.Context, cmd proto.CmdIdType, payload any) 
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.ReadTimeout)
 	defer cancel()
 
-	acked := false
 	for {
 		select {
 		case pkt := <-ch:
