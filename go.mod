@@ -26,7 +26,7 @@ require (
 	github.com/prometheus/client_golang v1.25.0
 	github.com/rkosegi/go-http-commons v0.0.4
 	github.com/rkosegi/slog-config v0.0.2
-	github.com/rkosegi/tuya-proto v0.0.0-20260818142017-82f645f6e686
+	github.com/rkosegi/tuya-proto v0.0.0-20261229050430-c6e2945f5bff
 	github.com/rkosegi/yaml-toolkit v1.0.70
 	github.com/samber/lo v1.53.0
 )

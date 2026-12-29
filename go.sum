@@ -66,8 +66,8 @@ github.com/rkosegi/go-http-commons v0.0.4 h1:XXLeiTVD+tljk8r3pItLc+ATNFXtRiq2B8l
 github.com/rkosegi/go-http-commons v0.0.4/go.mod h1:F9198YvqQBu1yoKcxZHCEwQoP5iOhHjY4Th4P8Tjz7s=
 github.com/rkosegi/slog-config v0.0.2 h1:tESsmU0Ftli9ojJSNYtaabFjM+Fy6oCEEbdgS/qmbq0=
 github.com/rkosegi/slog-config v0.0.2/go.mod h1:XorUpWz0n/RKkacPZSlIjxc9LzdVj+EDElKBpB2KKLs=
-github.com/rkosegi/tuya-proto v0.0.0-20260818142017-82f645f6e686 h1:lv/fAGBEtyrLC6w7F5nzEaWo2nCjnxW/wxoY8kVpSx4=
-github.com/rkosegi/tuya-proto v0.0.0-20260818142017-82f645f6e686/go.mod h1:0ywYvKVacn1az0HmQt58qxLdoGkVK58FfhnZ2EFByd4=
+github.com/rkosegi/tuya-proto v0.0.0-20261229050430-c6e2945f5bff h1:UGjx3MCWA0jA3m1Btu9TbaMmxecKiNy4SZZgWxaGNf4=
+github.com/rkosegi/tuya-proto v0.0.0-20261229050430-c6e2945f5bff/go.mod h1:VEwy+IIpx/7+6WJ4EYEcFyzuR1B5l1sIb2J0yOIUF7E=
 github.com/rkosegi/yaml-toolkit v1.0.70 h1:sR87ucGTA5leqrvi7lRSaExPE0R9bBWOWV7n/ITc5x8=
 github.com/rkosegi/yaml-toolkit v1.0.70/go.mod h1:9Biah3a8PlTQS/UNCQie/Oy5kf9fJZgi1HObHZZJYr0=
 github.com/rogpeppe/go-internal v1.14.1 h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=
